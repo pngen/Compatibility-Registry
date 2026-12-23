@@ -150,7 +150,7 @@ std::optional<Canon> resolve_profile_field(ProfileKind kind, const Canon& profil
     return resolve_capability_subfield(*v, tail);
 }
 
-std::optional<Canon> resolve_capability_subfield(const Canon& rec, std::string_view name) {
+static std::optional<std::uint32_t> capability_subfield_tag(std::string_view name) {
     struct Entry { const char* n; std::uint32_t tag; };
     static constexpr Entry entries[] = {
         { "compute_capability", 1 }, { "max_shared_memory", 2 },
@@ -159,17 +159,18 @@ std::optional<Canon> resolve_capability_subfield(const Canon& rec, std::string_v
         { "memory_feature_support", 7 }, { "max_threads_per_block", 8 },
         { "max_blocks_per_sm", 9 }, { "regs_per_thread", 10 }
     };
-    for (const auto& e : entries) {
-        if (nameeq(name, e.n)) {
-            const Canon* v = rec.field(e.tag);
-            if (v) return *v;
-            return std::nullopt;
-        }
-    }
+    for (const auto& e : entries) if (nameeq(name, e.n)) return e.tag;
     return std::nullopt;
 }
 
-struct Ver { std::uint64_t major = 0; std::uint64_t minor = 0; };
+std::optional<Canon> resolve_capability_subfield(const Canon& rec, std::string_view name) {
+    const auto tag = capability_subfield_tag(name);
+    const Canon* v = tag ? rec.field(*tag) : nullptr;
+    if (!v) return std::nullopt;
+    return *v;
+}
+
+using Ver = std::vector<std::uint64_t>;   // numeric components, most significant first
 
 static bool parse_num(std::string_view s, std::uint64_t& out) {
     if (s.empty()) return false;
@@ -179,44 +180,63 @@ static bool parse_num(std::string_view s, std::uint64_t& out) {
     return res.ec == std::errc() && res.ptr == e;
 }
 
-static Ver parse_ver(std::string_view s) {
+// The first dotted number in the text ("sm_120", "v12.9.1", "12.9-rc3"). Every
+// component counts; text without a number (or beyond 64 bits) is no version.
+static std::optional<Ver> parse_ver(std::string_view s) {
+    std::size_t i = 0;
+    while (i < s.size() && !std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
+    if (i == s.size()) return std::nullopt;
     Ver v;
-    if (s.empty()) return v;
-    std::string t;
-    for (char c : s) { if (std::isdigit(static_cast<unsigned char>(c)) || c == '.') t.push_back(c); }
-    std::size_t dot = t.find('.');
-    std::uint64_t mj = 0, mn = 0;
-    if (dot == std::string::npos) { parse_num(t, mj); }
-    else {
-        std::string a = t.substr(0, dot);
-        std::string b = t.substr(dot + 1);
-        parse_num(a, mj); parse_num(b, mn);
+    for (;;) {
+        std::size_t j = i;
+        while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j]))) ++j;
+        std::uint64_t n = 0;
+        if (!parse_num(s.substr(i, j - i), n)) return std::nullopt;
+        v.push_back(n);
+        if (j + 1 >= s.size() || s[j] != '.' || !std::isdigit(static_cast<unsigned char>(s[j + 1]))) return v;
+        i = j + 1;
     }
-    v.major = mj; v.minor = mn;
-    return v;
 }
 
 // A value of an unexpected kind (a profile is free-form canonical data) makes
 // the constraint fail; it must not throw out of the evaluation.
-static bool is_version(const Canon& c) {
-    return c.kind()==CanonKind::Uint || c.kind()==CanonKind::Str || c.kind()==CanonKind::Bytes;
+static std::optional<Ver> as_version(const Canon& c) {
+    if (c.kind() == CanonKind::Uint) return Ver{c.as_uint()};
+    if (c.kind() == CanonKind::Str || c.kind() == CanonKind::Bytes) return parse_ver(c.as_string());
+    return std::nullopt;
 }
 
-static bool as_number(const Canon& c, double& out) {
-    switch (c.kind()) {
-        case CanonKind::Float: out = c.as_float(); return true;
-        case CanonKind::Uint: out = static_cast<double>(c.as_uint()); return true;
-        case CanonKind::Int: out = static_cast<double>(c.as_int()); return true;
-        default: return false;
+static int cmp_ver(const Ver& a, const Ver& b) {
+    for (std::size_t i = 0; i < std::max(a.size(), b.size()); ++i) {
+        const std::uint64_t x = i < a.size() ? a[i] : 0, y = i < b.size() ? b[i] : 0;
+        if (x != y) return x < y ? -1 : 1;
     }
+    return 0;
 }
 
-static int cmp_ver(const Canon& a, const Canon& b) {
-    Ver av = a.kind()==CanonKind::Uint ? Ver{a.as_uint(), 0} : parse_ver(a.as_string());
-    Ver bv = b.kind()==CanonKind::Uint ? Ver{b.as_uint(), 0} : parse_ver(b.as_string());
-    if (av.major != bv.major) return av.major < bv.major ? -1 : 1;
-    if (av.minor != bv.minor) return av.minor < bv.minor ? -1 : 1;
-    return 0;
+// -1/0/1, or nullopt when either side is not numeric. Integers are compared
+// exactly: a double cannot tell neighbouring 64-bit values apart.
+static std::optional<int> cmp_number(const Canon& a, const Canon& b) {
+    auto integral = [](const Canon& c) { return c.kind() == CanonKind::Uint || c.kind() == CanonKind::Int; };
+    if (integral(a) && integral(b)) {
+        auto split = [](const Canon& c, bool& neg) -> std::uint64_t {
+            neg = c.kind() == CanonKind::Int && c.as_int() < 0;
+            return c.kind() == CanonKind::Uint ? c.as_uint() : static_cast<std::uint64_t>(c.as_int());
+        };
+        bool na = false, nb = false;
+        const std::uint64_t x = split(a, na), y = split(b, nb);
+        if (na != nb) return na ? -1 : 1;
+        return x == y ? 0 : (x < y ? -1 : 1);   // two's complement keeps the order of two negatives
+    }
+    auto number = [&](const Canon& c) -> std::optional<double> {
+        if (c.kind() == CanonKind::Float) return c.as_float();
+        if (c.kind() == CanonKind::Uint) return static_cast<double>(c.as_uint());
+        if (c.kind() == CanonKind::Int) return static_cast<double>(c.as_int());
+        return std::nullopt;
+    };
+    const auto x = number(a), y = number(b);
+    if (!x || !y) return std::nullopt;
+    return *x == *y ? 0 : (*x < *y ? -1 : 1);
 }
 
 static bool canon_equal(const Canon& a, const Canon& b) {
@@ -268,26 +288,22 @@ bool Constraint::evaluate(const Canon& left, const Canon& right, ProfileKind lk,
             for (const Canon& s : set) { if (canon_equal(*lv, s)) { why_ok = "value in allowed set"; return true; } }
             why_not = "value not in allowed set"; return false;
         }
-        case PredOp::Min: {
+        case PredOp::Min: case PredOp::Max: {
             if (!lv) { why_not = "field '" + field + "' unknown on left"; return false; }
-            double a = 0.0, b = 0.0;
-            if (!as_number(*lv, a) || !as_number(expected, b)) { why_not = "field '" + field + "' is not numeric"; return false; }
-            if (a >= b) { why_ok = "meets minimum"; return true; }
-            why_not = "below minimum"; return false;
-        }
-        case PredOp::Max: {
-            if (!lv) { why_not = "field '" + field + "' unknown on left"; return false; }
-            double a = 0.0, b = 0.0;
-            if (!as_number(*lv, a) || !as_number(expected, b)) { why_not = "field '" + field + "' is not numeric"; return false; }
-            if (a <= b) { why_ok = "within maximum"; return true; }
-            why_not = "exceeds maximum"; return false;
+            if (!right_field.empty() && !rv) { why_not = "field '" + right_field + "' unknown on right"; return false; }
+            const auto c = cmp_number(*lv, right_field.empty() ? expected : *rv);
+            if (!c) { why_not = "field '" + field + "' is not numeric"; return false; }
+            const bool min = op == PredOp::Min;
+            if (min ? *c >= 0 : *c <= 0) { why_ok = min ? "meets minimum" : "within maximum"; return true; }
+            why_not = min ? "below minimum" : "exceeds maximum"; return false;
         }
         case PredOp::VersionLt: case PredOp::VersionLe: case PredOp::VersionGt: case PredOp::VersionGe: {
             if (!lv) { why_not = "field '" + field + "' unknown on left"; return false; }
             if (!right_field.empty() && !rv) { why_not = "field '" + right_field + "' unknown on right"; return false; }
             const Canon& rhs = right_field.empty() ? expected : *rv;
-            if (!is_version(*lv) || !is_version(rhs)) { why_not = "field '" + field + "' is not a version"; return false; }
-            int c = cmp_ver(*lv, rhs);
+            const auto lver = as_version(*lv), rver = as_version(rhs);
+            if (!lver || !rver) { why_not = "field '" + field + "' is not a version"; return false; }
+            int c = cmp_ver(*lver, *rver);
             bool ok = false;
             if (op==PredOp::VersionLt) ok = c < 0;
             else if (op==PredOp::VersionLe) ok = c <= 0;
@@ -327,11 +343,18 @@ Canon apply_profile_field_edit(ProfileKind kind, const Canon& payload, const std
     auto tag = tag_for(kind, head);
     if (!tag) throw std::runtime_error("apply_profile_field_edit: unknown field '" + dotted_field + "'");
     if (payload.kind() != CanonKind::Record) throw std::runtime_error("apply_profile_field_edit: payload not a record");
-    Canon::Record rec = payload.as_record();
-    bool found = false;
-    for (auto& ent : rec) { if (ent.first == *tag) { ent.second = value; found = true; } }
-    if (!found) rec.emplace_back(*tag, value);
-    return Canon::mk_record(std::move(rec));
+    auto replaced = [](Canon::Record rec, std::uint32_t t, const Canon& v) {
+        bool found = false;
+        for (auto& ent : rec) { if (ent.first == t) { ent.second = v; found = true; } }
+        if (!found) rec.emplace_back(t, v);
+        return Canon::mk_record(std::move(rec));
+    };
+    if (dot == std::string::npos) return replaced(payload.as_record(), *tag, value);
+    // "record.subfield" changes that subfield only; the rest of the record stays.
+    const auto sub = capability_subfield_tag(std::string_view(dotted_field).substr(dot + 1));
+    const Canon* cur = payload.field(*tag);
+    if (!sub || (cur && cur->kind() != CanonKind::Record)) throw std::runtime_error("apply_profile_field_edit: unknown field '" + dotted_field + "'");
+    return replaced(payload.as_record(), *tag, replaced(cur ? cur->as_record() : Canon::Record{}, *sub, value));
 }
 
 } // namespace compat

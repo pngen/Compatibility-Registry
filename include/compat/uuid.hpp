@@ -28,9 +28,12 @@ public:
         Uuid u;
         std::string hex;
         hex.reserve(32);
-        for (char ch : s) {
-            if (ch == '-') continue;
-            hex.push_back(ch);
+        for (std::size_t i = 0; i < s.size(); ++i) {
+            if (s.size() == 36 && (i == 8 || i == 13 || i == 18 || i == 23)) {
+                if (s[i] != '-') throw std::invalid_argument("Uuid::from_string: misplaced separator");
+                continue;
+            }
+            hex.push_back(s[i]);   // a separator anywhere else is not a hex digit
         }
         if (hex.size() != 32) {
             throw std::invalid_argument("Uuid::from_string: invalid length");

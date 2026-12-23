@@ -2,6 +2,7 @@
 #include "compat/canonical.hpp"
 #include "compat/id.hpp"
 #include "compat/registry.hpp"
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -65,19 +66,27 @@ public:
     explicit CoordinatorServer(std::uint16_t port);
     CoordinatorServer(std::uint16_t port, std::unique_ptr<CompatibilityRegistry> seed);
     ~CoordinatorServer();
-    void run();            // accepts until shutdown
-    void stop();
+    // Binds the loopback port (0 = any free one, see port()); false with a reason
+    // when it is not available.
+    bool start(std::string& err);
+    void run();            // starts if necessary and serves until shutdown or stop()
+    void stop();           // from any thread; final
     std::uint16_t port() const { return port_; }
 private:
     struct SourceInfo { Uuid boot_id; std::uint64_t generation = 1; std::string scope; };
     bool handle_request(const NetMessage& msg, NetMessage& response);
+    bool scope_covers_profile(const std::string& scope, const Uuid& id, bool if_unknown) const;
+    void close_listener();
     std::uint16_t port_;
-    std::uint64_t socket_ = 0;   // raw socket
-    bool running_ = false;
+    std::mutex net_mtx_;         // guards the two sockets
+    std::uint64_t socket_ = 0;   // raw listening socket
+    std::uint64_t client_ = 0;   // connection being served
+    std::atomic<bool> stopping_{false};
     std::unique_ptr<CompatibilityRegistry> registry_ = std::make_unique<CompatibilityRegistry>();
     std::mutex mtx_;
     std::uint64_t epoch_ = 1;
     std::map<std::string, SourceInfo> sources_;
+    std::map<Uuid, std::string> profile_domains_;   // domain each profile was published under
 };
 
 // --- Source / consumer client ---
@@ -106,11 +115,14 @@ public:
     bool shutdown(std::string& err);
     void set_epoch(std::uint64_t e) { epoch_ = e; }
     std::uint64_t epoch() const { return epoch_; }
+    // Oldest generation the coordinator accepts from the source registered last.
+    std::uint64_t source_generation() const { return source_generation_; }
 private:
     std::uint16_t port_;
     std::uint64_t socket_ = 0;
     bool connected_ = false;
     std::uint64_t epoch_ = 0;   // coordinator epoch learned at RegisterSource
+    std::uint64_t source_generation_ = 1;
 };
 
 } // namespace compat

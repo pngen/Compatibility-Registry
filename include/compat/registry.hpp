@@ -106,12 +106,16 @@ public:
     CompatibilityRuleId register_rule(CompatibilityRule rule);
     bool supersede_rule(CompatibilityRuleId id, CompatibilityRule rule);
     bool disable_rule(CompatibilityRuleId id);
-    std::vector<CompatibilityRule> active_rules() const;
+    std::vector<CompatibilityRule> active_rules() const;           // ordered by rule id
+    // Every generation of the rule, oldest first; all but the last are superseded.
+    std::vector<RuleRecord> rule_history(CompatibilityRuleId id) const;
 
     // --- evidence ---
     // Returns false (and stores nothing) for evidence whose source generation
-    // is older than the newest seen from the same source.
+    // is older than the newest seen from the same source, for a malformed record,
+    // and for one that would edit recorded evidence instead of superseding it.
     bool register_evidence(EvidenceRecord ev);
+    Generation source_generation(const std::string& source) const;  // newest seen, 0 = none
     const EvidenceRecord* find_evidence(EvidenceId id) const;
 
     // --- policy ---
@@ -155,15 +159,17 @@ private:
 
     std::unordered_map<Uuid, std::deque<ProfileRecord>, UuidHash> profiles_;
     std::unordered_map<Uuid, RuleRecord, UuidHash> rules_;
+    std::vector<RuleRecord> rule_history_;                            // superseded generations, oldest first
     std::unordered_map<Uuid, EvidenceRecord, UuidHash> evidence_;
     std::unordered_map<std::string, std::uint64_t> source_generation_;  // newest generation per evidence source
-    mutable std::unordered_map<Sha256::Digest, CompatibilityDecision, DigestHash> decisions_;
+    mutable std::unordered_map<Uuid, CompatibilityDecision, UuidHash> decisions_;  // by decision id
     std::vector<Invalidation> invalidations_;
     std::unordered_map<Uuid, std::vector<Uuid>, UuidHash> deps_;      // id -> deps
     std::unordered_map<Uuid, std::vector<Uuid>, UuidHash> reverse_;   // id -> dependents
     std::uint64_t registry_gen_ = 0;
     Uuid policy_id_;
     std::uint64_t rule_gen_ = 0;
+    std::uint64_t policy_gen_ = 0;
     std::uint64_t evidence_gen_ = 0;
     std::uint64_t capability_gen_ = 0;
 
@@ -171,6 +177,7 @@ private:
     CompatibilityDecision evaluate_locked(Uuid left, Uuid right, bool requirement) const;
     void add_dependency(Uuid id, const std::vector<Uuid>& deps);
     void remove_dependency(Uuid id);
+    void install_rule(CompatibilityRule rule);
     static bool dfs_cycle(const std::unordered_map<Uuid, std::vector<Uuid>, UuidHash>& g, const Uuid& n,
                           std::unordered_map<Uuid, int, UuidHash>& color);
     bool create_cycle(Uuid from, const std::vector<Uuid>& to) const;

@@ -4,12 +4,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 using namespace compat;
 
-static std::unique_ptr<CompatibilityRegistry> build_demo() {
+// The profiles by what they are: query_by_kind() orders them by their random ids.
+struct DemoIds { Uuid d120, d90, k120, k130; };
+
+static std::unique_ptr<CompatibilityRegistry> build_demo(DemoIds& ids) {
     auto reg = std::make_unique<CompatibilityRegistry>();
     // device profiles
     DeviceProfile d120; d120.device_id=DeviceId::genseed(); d120.vendor="NVIDIA";
@@ -33,7 +37,7 @@ static std::unique_ptr<CompatibilityRegistry> build_demo() {
     Constraint inc; inc.op=PredOp::VersionGt; inc.field="compute_capability"; inc.right_field="compute_capability";
     rule.required.push_back(req); rule.incompatible_with.push_back(inc);
     reg->register_rule(rule);
-    (void)d120id; (void)d90id; (void)k130id;
+    ids = DemoIds{d120id.value, d90id.value, k120id.value, k130id.value};
     return reg;
 }
 
@@ -55,7 +59,7 @@ int main(int argc, char** argv) {
         std::vector<CudaDeviceInfo> devs = discover_cuda_devices();
         if (devs.empty() || !devs[0].initialized) {
             std::printf("CUDA device discovery: %s\n", devs.empty()? "none" : devs[0].error.c_str());
-            return 0;
+            return 1;
         }
         for (const auto& d : devs) {
             std::printf("device %d: %s\n", d.ordinal, d.name.c_str());
@@ -71,10 +75,9 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (cmd == "demo") {
-        auto reg = build_demo();
-        auto by = reg->query_by_kind(ProfileKind::Device);
-        auto ks = reg->query_by_kind(ProfileKind::Kernel);
-        Uuid d120 = by[0].id, k120 = ks[0].id, k130 = ks[1].id;
+        DemoIds ids;
+        auto reg = build_demo(ids);
+        const Uuid d120 = ids.d120, k120 = ids.k120, k130 = ids.k130;
         std::printf("=== pair (kernel 12.0 vs device 12.0) ===\n");
         auto c1 = reg->evaluate_pair(k120, d120);
         print_decision(c1);
@@ -82,12 +85,14 @@ int main(int argc, char** argv) {
         auto c2 = reg->evaluate_pair(k130, d120);
         print_decision(c2);
         std::printf("=== matrix 2x2 ===\n");
-        auto mr = reg->matrix({k120, k130}, {by[0].id, by[1].id});
+        auto mr = reg->matrix({k120, k130}, {ids.d120, ids.d90});
         std::printf("  compatible=%zu incompatible=%zu cells=%zu\n", mr.compatible, mr.incompatible, mr.cells.size());
         std::printf("=== snapshot/save/recover/replay ===\n");
         std::vector<std::uint8_t> snap = reg->snapshot();
-        reg->save("build\\cli_registry.bin");
-        auto reg2 = CompatibilityRegistry::load("build\\cli_registry.bin");
+        const std::string file = (std::filesystem::temp_directory_path() / ("compat_demo_" + Uuid::genseed().to_string() + ".bin")).string();
+        if (!reg->save(file)) { std::fprintf(stderr, "cannot write %s\n", file.c_str()); return 1; }
+        auto reg2 = CompatibilityRegistry::load(file);
+        std::filesystem::remove(file);
         auto rp = reg2->evaluate_pair(k120, d120);
         std::printf("  replay digest equals? %s\n", rp.digest == c1.digest ? "YES" : "NO");
         std::printf("  loaded profiles: %zu\n", reg2->stats().profiles);
@@ -98,6 +103,10 @@ int main(int argc, char** argv) {
         std::printf("=== history / dependencies ===\n");
         std::printf("  dependencies of kernel: %zu\n", reg->dependencies_of(k120).size());
         std::printf("  registry generation: %llu\n", (unsigned long long)reg->current_registry_generation().g.value);
+        return 0;
+    }
+    if (cmd == "cuda" || cmd == "multiprocess") {
+        std::printf("run %s\n", cmd == "cuda" ? "compat_cuda_proof" : "compat_net_proof");
         return 0;
     }
     if (cmd == "help") {

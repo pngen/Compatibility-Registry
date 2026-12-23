@@ -24,7 +24,12 @@ std::string coordinator_exe() {
     return exe;
 }
 
-// A coordinator process on a fixed loopback port.
+std::uint16_t next_port() {
+    static unsigned n = 0;
+    return static_cast<std::uint16_t>(40000 + (GetCurrentProcessId() * 37 + n++) % 9000);
+}
+
+// A coordinator process on a loopback port of this test run.
 struct Coordinator {
     PROCESS_INFORMATION pi{};
     bool start(std::uint16_t port) {
@@ -106,7 +111,7 @@ int main() {
 
     TEST("source generation and domain fence rules, evidence and invalidation");
     {
-        const std::uint16_t port = 19747;
+        const std::uint16_t port = next_port();
         Coordinator coord;
         CHECK(coord.start(port));
         RegistryClient c(port);
@@ -131,7 +136,7 @@ int main() {
 
     TEST("requests that fail to evaluate are rejected without stopping the coordinator");
     {
-        const std::uint16_t port = 19748;
+        const std::uint16_t port = next_port();
         Coordinator coord;
         CHECK(coord.start(port));
         RegistryClient c(port);
@@ -189,7 +194,7 @@ int main() {
 
     TEST("a deeply nested frame is rejected without stopping the coordinator");
     {
-        const std::uint16_t port = 19749;
+        const std::uint16_t port = next_port();
         Coordinator coord;
         CHECK(coord.start(port));
         const std::size_t depth = 100000;

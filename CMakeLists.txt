@@ -64,7 +64,7 @@ if(COMPAT_BUILD_SHARED AND WIN32)
 endif()
 
 if(COMPAT_HAVE_CUDA)
-    target_include_directories(compat PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
+    target_include_directories(compat PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
     target_link_libraries(compat PRIVATE CUDA::cudart CUDA::cuda_driver)
     target_compile_definitions(compat PRIVATE COMPAT_HAVE_CUDA=1)
 else()

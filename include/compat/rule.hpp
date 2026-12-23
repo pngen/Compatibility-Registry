@@ -13,7 +13,8 @@ namespace compat {
 
 std::optional<Canon> resolve_profile_field(ProfileKind kind, const Canon& profile, std::string_view dotted_name);
 
-// Rebuild a profile payload with a single (top-level) field replaced by value.
+// Rebuild a profile payload with a single field (top-level or one subfield of a
+// nested record) replaced by value. Throws for a field the kind does not have.
 // Returns a new canonical record; does not mutate the input.
 Canon apply_profile_field_edit(ProfileKind kind, const Canon& payload, const std::string& dotted_field, const Canon& value);
 
@@ -71,7 +72,7 @@ struct CompatibilityRule {
     CompatibilityRuleId rule_id;
     Generation generation;
     std::string domain;
-    std::string scope;
+    std::string scope = "pair";             // pair | requirement | counterfactual
     int priority = 0;
     bool active = true;
     RuleKind kind = RuleKind::Equality;

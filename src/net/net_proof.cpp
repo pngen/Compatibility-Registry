@@ -30,11 +30,22 @@ static bool wait_port(std::uint16_t port) {
 }
 static bool spawn_cmd(std::uint16_t port, const std::string& recover, PROCESS_INFORMATION& pi) {
     STARTUPINFOA si{}; si.cb = sizeof(si);
-    std::string cmd = "build\\Release\\compat_coordinator.exe --port " + std::to_string(port);
-    if (!recover.empty()) cmd += " --recover " + recover;
+    // The coordinator is built next to this program.
+    char self[MAX_PATH] = {};
+    ::GetModuleFileNameA(nullptr, self, MAX_PATH);
+    const std::string exe(self);
+    std::string cmd = "\"" + exe.substr(0, exe.find_last_of('\\') + 1) + "compat_coordinator.exe\" --port " + std::to_string(port);
+    if (!recover.empty()) cmd += " --recover \"" + recover + "\"";
     std::vector<char> cmdline(cmd.begin(), cmd.end()); cmdline.push_back(0);
     BOOL ok = ::CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
     return ok == TRUE;
+}
+// The coordinator was asked to shut down; one that does not is stopped here.
+static void finish(PROCESS_INFORMATION& pi) {
+    if (pi.hProcess && ::WaitForSingleObject(pi.hProcess, 5000) != WAIT_OBJECT_0) {
+        ck(false, "coordinator exits after shutdown");
+        ::TerminateProcess(pi.hProcess, 1);
+    }
 }
 static KernelProfile makeKernel(const std::string& cc, const std::string& digest) {
     KernelProfile kp; kp.kernel_artifact_id=KernelArtifactId::genseed(); kp.operation="add";
@@ -58,7 +69,10 @@ int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("=== Compatibility Registry multiprocess proof (real coordinator OS process + framed TCP) ===\n");
     WSADATA wd; WSAStartup(MAKEWORD(2,2), &wd);
-    const std::uint16_t port = 19731;
+    const std::uint16_t port = static_cast<std::uint16_t>(20000 + (::GetCurrentProcessId() * 37) % 20000);
+    char dir[MAX_PATH] = {};
+    ::GetTempPathA(MAX_PATH, dir);
+    const std::string snapPath = std::string(dir) + "compat_net_proof_" + std::to_string(::GetCurrentProcessId()) + ".bin";
 
     PROCESS_INFORMATION pi; pi.hProcess=nullptr; pi.hThread=nullptr;
     ck(spawn_cmd(port, "", pi), "spawned coordinator OS process");
@@ -129,23 +143,24 @@ int main() {
         const Canon* v = resp.payload.field(1);
         if (v && v->kind()==CanonKind::Bytes){ const std::string& s=v->as_string(); snap.assign(s.begin(), s.end()); } } }
     ck(!snap.empty(), "[20] snapshot captured over TCP");
-    { std::ofstream of("build\\net_registry.bin", std::ios::binary); of.write(reinterpret_cast<const char*>(snap.data()), static_cast<std::streamsize>(snap.size())); }
+    { std::ofstream of(snapPath, std::ios::binary); of.write(reinterpret_cast<const char*>(snap.data()), static_cast<std::streamsize>(snap.size())); }
 
     ctl.shutdown(err);
-    ::WaitForSingleObject(pi.hProcess, 5000);
-    ::CloseHandle(pi.hThread); ::CloseHandle(pi.hProcess);
+    finish(pi);
+    if (pi.hProcess) { ::CloseHandle(pi.hThread); ::CloseHandle(pi.hProcess); }
 
     // 21. reload in a fresh coordinator process
     PROCESS_INFORMATION pi2; pi2.hProcess=nullptr; pi2.hThread=nullptr;
-    ck(spawn_cmd(port, "build\\net_registry.bin", pi2), "spawned fresh coordinator #2 (recovered registry)");
+    ck(spawn_cmd(port, snapPath, pi2), "spawned fresh coordinator #2 (recovered registry)");
     ck(wait_port(port), "coordinator #2 listening");
     RegistryClient r2(port); std::string err2; r2.connect(err2);
     CompatibilityDecision dReplay;
     ck(r2.query_pair(kId, devId, dReplay, err2), "[22] replayed prior decision over fresh coordinator");
-    ck(dReplay.decision_id == dFinal.decision_id && dReplay.outcome == dFinal.outcome, "[22-24] same decision digest + outcome reproduced after recovery");
+    ck(dReplay.decision_id == dFinal.decision_id && dReplay.digest == dFinal.digest && dReplay.outcome == dFinal.outcome, "[22-24] same decision digest + outcome reproduced after recovery");
     r2.shutdown(err2);
-    ::WaitForSingleObject(pi2.hProcess, 5000);
-    ::CloseHandle(pi2.hThread); ::CloseHandle(pi2.hProcess);
+    finish(pi2);
+    std::remove(snapPath.c_str());
+    if (pi2.hProcess) { ::CloseHandle(pi2.hThread); ::CloseHandle(pi2.hProcess); }
 
     std::printf("\n=== multiprocess proof %s ===\n", failures ? "FAILED" : "PASSED");
     return failures ? 1 : 0;

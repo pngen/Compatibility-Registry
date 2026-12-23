@@ -19,7 +19,7 @@ std::vector<CudaDeviceInfo> discover_cuda_devices() {
 }
 DeviceProfile make_cuda_device_profile(const CudaDeviceInfo& info) {
     DeviceProfile p;
-    p.device_id = DeviceId::genseed();
+    p.device_id = info.uuid.is_zero() ? DeviceId::genseed() : DeviceId(info.uuid);   // the same device is the same identity
     p.vendor = "NVIDIA";
     p.architecture = info.initialized ? ("sm_" + info.compute_capability) : "";
     p.compute_capability = info.initialized ? info.compute_capability : "";
@@ -37,7 +37,7 @@ DeviceProfile make_cuda_device_profile(const CudaDeviceInfo& info) {
 
 static std::string format_cuda_version(int v) {
     int major = v / 1000;
-    int minor = v % 1000;
+    int minor = v % 1000 / 10;   // CUDA encodes 12.9 as 12090
     std::ostringstream ss; ss << major << "." << minor;
     return ss.str();
 }
@@ -69,6 +69,9 @@ std::vector<CudaDeviceInfo> discover_cuda_devices() {
         } else {
             d.initialized = true;
             d.name = prop.name;
+            Uuid::Bytes id{};
+            std::memcpy(id.data(), prop.uuid.bytes, id.size());
+            d.uuid = Uuid(id);
             std::ostringstream cc; cc << prop.major << "." << prop.minor; d.compute_capability = cc.str();
             d.total_memory = static_cast<std::uint64_t>(prop.totalGlobalMem);
             d.shared_memory_per_block = static_cast<std::uint64_t>(prop.sharedMemPerBlock);
@@ -85,7 +88,7 @@ std::vector<CudaDeviceInfo> discover_cuda_devices() {
 
 DeviceProfile make_cuda_device_profile(const CudaDeviceInfo& info) {
     DeviceProfile p;
-    p.device_id = DeviceId::genseed();
+    p.device_id = info.uuid.is_zero() ? DeviceId::genseed() : DeviceId(info.uuid);   // the same device is the same identity
     p.vendor = "NVIDIA";
     p.architecture = info.initialized ? ("sm_" + info.compute_capability) : "";
     p.compute_capability = info.initialized ? info.compute_capability : "";

@@ -102,11 +102,15 @@ int main() {
         Constraint inc; inc.op=PredOp::VersionGt; inc.field="compute_capability"; inc.right_field="compute_capability"; rule.incompatible_with.push_back(inc);
         reg.register_rule(rule);
         auto d = reg.evaluate_pair(kid, devId);
-        check(d.outcome == Outcome::Incompatible, "[B] unsupported arch rejected before execution (registry-level)");
+        check(!is_positive(d.outcome), "[B] nothing is compatible with a device that was not observed");
+        std::fflush(stdout);
         return failures ? 1 : 0;
     }
 
     const auto& dev = devs[0];
+    int rv = 0;
+    check(cudaRuntimeGetVersion(&rv) == cudaSuccess && dev.runtime_version == std::to_string(rv / 1000) + "." + std::to_string(rv % 1000 / 10), "runtime version is reported as major.minor");
+    check(make_cuda_device_profile(dev).to_canon().field(devf::DeviceId)->as_uuid() == make_cuda_device_profile(discover_cuda_devices()[0]).device_id.value, "the same device keeps its identity");
     std::printf("  device: %s  compute=%s  mem=%llu MB  runtime=%s  driver=%s\n",
                 dev.name.c_str(), dev.compute_capability.c_str(),
                 (unsigned long long)(dev.total_memory/(1024*1024)), dev.runtime_version.c_str(), dev.driver_version.c_str());
@@ -183,5 +187,6 @@ int main() {
     check(decE1.decision_id != decE2.decision_id, "[E] historical and current decisions remain distinct after toolchain/runtime gen change");
 
     std::printf("\n=== CUDA proof %s ===\n", failures ? "FAILED" : "PASSED");
+    std::fflush(stdout);
     return failures ? 1 : 0;
 }

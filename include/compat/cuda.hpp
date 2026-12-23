@@ -23,6 +23,7 @@ struct CudaDeviceInfo {
     std::string runtime_version;      // e.g. "12.9"
     bool initialized = false;         // did discovery succeed?
     std::string error;
+    Uuid uuid;                        // the device's own UUID, zero if not observed
 };
 
 // Discovers real CUDA devices through the CUDA runtime/driver APIs. Returns one

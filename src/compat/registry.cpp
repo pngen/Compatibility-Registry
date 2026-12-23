@@ -2,9 +2,17 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <utility>
 #include <functional>
+#include <atomic>
+#include <cstdio>
+#include <unordered_set>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#endif
 
 namespace compat {
 
@@ -38,20 +46,12 @@ RegistryGeneration CompatibilityRegistry::current_registry_generation() const {
 // ---------------------------------------------------------------------------
 void CompatibilityRegistry::add_dependency(Uuid id, const std::vector<Uuid>& deps) {
     // remove any prior edges from id, then add fresh ones. Reverse edges updated.
-    if (deps_.count(id)) {
-        for (const auto& d : deps_[id]) {
-            auto it = reverse_.find(d);
-            if (it != reverse_.end()) {
-                auto& v = it->second;
-                v.erase(std::remove(v.begin(), v.end(), id), v.end());
-                if (v.empty()) reverse_.erase(it);
-            }
-        }
-        deps_[id].clear();
-    }
+    remove_dependency(id);
     for (const auto& d : deps) {
-        if (d == id) continue; // self edge ignored for adjacency; cycle detect handles
-        deps_[id].push_back(d);
+        if (d == id) continue;   // only in snapshots of earlier versions; registration rejects it
+        auto& out = deps_[id];
+        if (std::find(out.begin(), out.end(), d) != out.end()) continue;
+        out.push_back(d);
         reverse_[d].push_back(id);
     }
 }
@@ -72,18 +72,18 @@ void CompatibilityRegistry::remove_dependency(Uuid id) {
 
 bool CompatibilityRegistry::dfs_cycle(const std::unordered_map<Uuid, std::vector<Uuid>, UuidHash>& g,
                                       const Uuid& n, std::unordered_map<Uuid, int, UuidHash>& color) {
+    // Explicit stack: a long dependency chain must not exhaust the thread's own.
+    std::vector<std::pair<Uuid, std::size_t>> stack{{n, 0}};
     color[n] = 1; // visiting
-    auto it = g.find(n);
-    if (it != g.end()) {
-        for (const auto& next : it->second) {
-            auto c = color.find(next);
-            if (c != color.end() && c->second == 1) return true;
-            if (c == color.end() || c->second == 0) {
-                if (dfs_cycle(g, next, color)) return true;
-            }
-        }
+    while (!stack.empty()) {
+        const Uuid cur = stack.back().first;
+        auto it = g.find(cur);
+        if (it == g.end() || stack.back().second == it->second.size()) { color[cur] = 2; stack.pop_back(); continue; }  // done
+        const Uuid next = it->second[stack.back().second++];
+        int& c = color[next];
+        if (c == 1) return true;
+        if (c == 0) { c = 1; stack.emplace_back(next, 0); }
     }
-    color[n] = 2; // done
     return false;
 }
 
@@ -99,17 +99,15 @@ bool CompatibilityRegistry::has_cycle() const {
 }
 
 bool CompatibilityRegistry::create_cycle(Uuid from, const std::vector<Uuid>& to) const {
-    // Build the prospective graph (`from`'s edges replaced by `to`) and detect a cycle.
-    auto g = deps_;
-    g[from].clear();
-    for (const auto& d : to) { if (d != from) g[from].push_back(d); }
-    std::sort(g[from].begin(), g[from].end());
-    g[from].erase(std::unique(g[from].begin(), g[from].end()), g[from].end());
-    std::unordered_map<Uuid, int, UuidHash> color;
-    for (const auto& [id, dd] : g) {
-        if (color.find(id) == color.end() || color[id] == 0) {
-            if (dfs_cycle(g, id, color)) return true;
-        }
+    // The stored graph is acyclic, so a new cycle has to lead back to `from`.
+    std::vector<Uuid> stack(to);
+    std::unordered_set<Uuid, UuidHash> seen;
+    while (!stack.empty()) {
+        const Uuid cur = stack.back(); stack.pop_back();
+        if (cur == from) return true;   // includes a profile that depends on itself
+        if (!seen.insert(cur).second) continue;
+        auto it = deps_.find(cur);
+        if (it != deps_.end()) stack.insert(stack.end(), it->second.begin(), it->second.end());
     }
     return false;
 }
@@ -117,6 +115,23 @@ bool CompatibilityRegistry::create_cycle(Uuid from, const std::vector<Uuid>& to)
 // ---------------------------------------------------------------------------
 // Profile lifecycle
 // ---------------------------------------------------------------------------
+// Whatever is accepted has to survive snapshot() and recover(): the decoder
+// allows 128 levels, of which the snapshot uses 3 above a profile payload and 6
+// above a rule or evidence value.
+static bool depth_within(const Canon& c, std::size_t left) {
+    auto deeper = [&](const Canon& e) { return left > 0 && depth_within(e, left - 1); };
+    if (c.kind() == CanonKind::Sequence) return std::all_of(c.as_seq().begin(), c.as_seq().end(), deeper);
+    if (c.kind() == CanonKind::Record) return std::all_of(c.as_record().begin(), c.as_record().end(), [&](const auto& f) { return deeper(f.second); });
+    return true;
+}
+static constexpr std::size_t kPayloadDepth = 125, kValueDepth = 122;
+
+static void check_profile(const ProfileRecord& rec) {
+    if (rec.kind > ProfileKind::CapabilitySet) throw std::runtime_error("profile: invalid kind");
+    if (rec.payload.kind() != CanonKind::Record) throw std::runtime_error("profile: payload is not a canonical record");
+    if (!depth_within(rec.payload, kPayloadDepth)) throw std::runtime_error("profile: payload nested too deeply");
+}
+
 ProfileId CompatibilityRegistry::register_profile(ProfileKind kind, Canon payload, std::vector<Uuid> deps, std::string provenance) {
     ProfileRecord rec;
     rec.kind = kind;
@@ -124,12 +139,15 @@ ProfileId CompatibilityRegistry::register_profile(ProfileKind kind, Canon payloa
     rec.payload = std::move(payload);
     rec.deps = std::move(deps);
     rec.provenance = std::move(provenance);
-    rec.fingerprint = canonical_fingerprint_hex(rec.payload);
     return register_profile(std::move(rec));
 }
 
 ProfileId CompatibilityRegistry::register_profile(ProfileRecord rec) {
     std::lock_guard<std::mutex> lk(mutex_);
+    check_profile(rec);
+    if (rec.id.is_zero()) rec.id = Uuid::genseed();   // no identity given: records without one must not collide
+    rec.active = true;
+    rec.superseded = false;
     rec.fingerprint = canonical_fingerprint_hex(rec.payload);
     // Idempotent: identical content + deps returns the existing identity.
     auto it = profiles_.find(rec.id);
@@ -172,9 +190,10 @@ ProfileId CompatibilityRegistry::supersede_profile(ProfileKind kind, Uuid id, Ca
     rec.payload = std::move(payload);
     rec.deps = std::move(deps);
     rec.provenance = std::move(provenance);
+    check_profile(rec);
     rec.fingerprint = canonical_fingerprint_hex(rec.payload);
     const ProfileRecord& latest = it->second.back();
-    if (latest.active && latest.fingerprint == rec.fingerprint && latest.deps == rec.deps) {
+    if (latest.active && latest.fingerprint == rec.fingerprint && latest.deps == rec.deps && latest.kind == rec.kind) {
         return ProfileId{id}; // no semantic change
     }
     // Reject dependency cycles before mutating authoritative state.
@@ -250,36 +269,59 @@ std::vector<ProfileRecord> CompatibilityRegistry::query_by_kind(ProfileKind kind
 // ---------------------------------------------------------------------------
 // Rules
 // ---------------------------------------------------------------------------
-CompatibilityRuleId CompatibilityRegistry::register_rule(CompatibilityRule rule) {
-    std::lock_guard<std::mutex> lk(mutex_);
-    if (rule.generation.value == 0) {
-        auto it = rules_.find(rule.rule_id);
-        // A known rule continues its own generations, also after it was
-        // disabled (a fresh counter value could repeat an earlier generation).
-        if (it != rules_.end()) {
-            rule.generation.value = it->second.rule.generation.value + 1;
-        } else {
-            rule.generation.value = ++rule_gen_;
+static void check_rule(const CompatibilityRule& rule) {
+    bool ok = rule.kind <= RuleKind::PolicyOverride && rule.outcome <= Outcome::InsufficientEvidence;
+    for (const auto& k : {rule.left_kind, rule.right_kind}) ok = ok && (!k || *k <= ProfileKind::CapabilitySet);
+    for (const auto* list : {&rule.required, &rule.any_of, &rule.incompatible_with, &rule.conditions}) {
+        for (const auto& c : *list) {
+            ok = ok && c.op <= PredOp::Truthy && depth_within(c.expected, kValueDepth) && depth_within(c.expected2, kValueDepth);
+            for (const auto& v : c.set) ok = ok && depth_within(v, kValueDepth);
         }
     }
+    if (!ok) throw std::runtime_error("rule: invalid enumerator or value nested too deeply");
+}
+
+// Makes `rule` the current generation of its identity; the replaced one stays
+// in the history. Caller holds the lock.
+void CompatibilityRegistry::install_rule(CompatibilityRule rule) {
     auto it = rules_.find(rule.rule_id);
-    if (it != rules_.end()) it->second.superseded = true;
-    RuleRecord rr; rr.rule = rule; rr.active = true;
-    rules_[rule.rule_id] = rr;
+    if (it != rules_.end()) {
+        RuleRecord old = std::move(it->second);
+        old.active = false; old.rule.active = false; old.superseded = true;
+        rule_history_.push_back(std::move(old));
+    }
+    RuleRecord rr; rr.active = rule.active; rr.superseded = !rule.active;
+    const Uuid id = rule.rule_id;
+    rr.rule = std::move(rule);
+    rules_[id] = std::move(rr);
     registry_gen_++;
-    return rule.rule_id;
+}
+
+CompatibilityRuleId CompatibilityRegistry::register_rule(CompatibilityRule rule) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    check_rule(rule);
+    if (rule.rule_id.is_zero()) rule.rule_id = CompatibilityRuleId::genseed();   // rules without an identity must not replace one another
+    auto it = rules_.find(rule.rule_id);
+    // A known rule continues its own generations, also after it was disabled;
+    // a generation given by the caller cannot take it back to an earlier one.
+    if (it != rules_.end()) {
+        rule.generation.value = std::max(rule.generation.value, it->second.rule.generation.value + 1);
+    } else if (rule.generation.value == 0) {
+        rule.generation.value = ++rule_gen_;
+    }
+    const CompatibilityRuleId id = rule.rule_id;
+    install_rule(std::move(rule));
+    return id;
 }
 
 bool CompatibilityRegistry::supersede_rule(CompatibilityRuleId id, CompatibilityRule rule) {
     std::lock_guard<std::mutex> lk(mutex_);
     auto it = rules_.find(id);
     if (it == rules_.end()) return false;
+    check_rule(rule);
     rule.rule_id = id;
     rule.generation.value = it->second.rule.generation.value + 1;
-    it->second.superseded = true;
-    RuleRecord rr; rr.rule = rule; rr.active = true;
-    rules_[id] = rr;
-    registry_gen_++;
+    install_rule(std::move(rule));
     return true;
 }
 
@@ -288,6 +330,7 @@ bool CompatibilityRegistry::disable_rule(CompatibilityRuleId id) {
     auto it = rules_.find(id);
     if (it == rules_.end()) return false;
     it->second.active = false;
+    it->second.rule.active = false;
     it->second.superseded = true;
     registry_gen_++;
     return true;
@@ -297,25 +340,51 @@ std::vector<CompatibilityRule> CompatibilityRegistry::active_rules() const {
     std::lock_guard<std::mutex> lk(mutex_);
     std::vector<CompatibilityRule> out;
     for (const auto& [id, rr] : rules_) if (rr.active) out.push_back(rr.rule);
+    std::sort(out.begin(), out.end(), [](const CompatibilityRule& a, const CompatibilityRule& b) { return a.rule_id < b.rule_id; });
+    return out;
+}
+
+std::vector<RuleRecord> CompatibilityRegistry::rule_history(CompatibilityRuleId id) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    std::vector<RuleRecord> out;
+    for (const auto& rr : rule_history_) if (rr.rule.rule_id == id) out.push_back(rr);
+    auto it = rules_.find(id);
+    if (it != rules_.end()) out.push_back(it->second);
     return out;
 }
 
 // ---------------------------------------------------------------------------
 // Evidence
 // ---------------------------------------------------------------------------
+static Canon enc_evidence(const EvidenceRecord& e);
+
 bool CompatibilityRegistry::register_evidence(EvidenceRecord ev) {
     std::lock_guard<std::mutex> lk(mutex_);
+    if (ev.kind > EvidenceKind::Unavailable || !depth_within(ev.value, kValueDepth)) return false;
     // Evidence from a source at an older generation than the newest seen from
     // that source is stale and is discarded.
     if (!ev.source.empty()) {
-        std::uint64_t& newest = source_generation_[ev.source];
-        if (ev.source_generation.value < newest) return false;
-        newest = ev.source_generation.value;
+        auto it = source_generation_.find(ev.source);
+        if (it != source_generation_.end() && ev.source_generation.value < it->second) return false;
     }
+    if (ev.id.is_zero()) ev.id = EvidenceId::genseed();   // records without an identity must not replace one another
+    auto it = evidence_.find(ev.id);
+    if (it != evidence_.end()) {
+        if (canonical_encode(enc_evidence(it->second)) == canonical_encode(enc_evidence(ev))) return true;
+        // Recorded evidence is replaced by a newer generation of its own source only, never edited.
+        if (it->second.source != ev.source || ev.source_generation.value <= it->second.source_generation.value) return false;
+    }
+    if (!ev.source.empty()) source_generation_[ev.source] = ev.source_generation.value;
     evidence_[ev.id] = std::move(ev);
     evidence_gen_++;
     registry_gen_++;
     return true;
+}
+
+Generation CompatibilityRegistry::source_generation(const std::string& source) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    auto it = source_generation_.find(source);
+    return Generation{it == source_generation_.end() ? 0u : it->second};
 }
 
 const EvidenceRecord* CompatibilityRegistry::find_evidence(EvidenceId id) const {
@@ -331,6 +400,7 @@ const EvidenceRecord* CompatibilityRegistry::find_evidence(EvidenceId id) const 
 void CompatibilityRegistry::set_policy(PolicyId policy) {
     std::lock_guard<std::mutex> lk(mutex_);
     policy_id_ = policy;
+    policy_gen_++;
     registry_gen_++;
 }
 
@@ -341,6 +411,7 @@ struct RuleEval {
     bool definite = false;
     bool incompat = false;
     bool missing = false;
+    bool veto_unknown = false;   // an incompatibility clause lacks evidence
     Outcome outcome = Outcome::Unknown;
     std::vector<ConstraintItem> satisfied;
     std::vector<ConstraintItem> failed;
@@ -350,34 +421,53 @@ struct RuleEval {
 };
 
 
-static bool constraint_known(const Constraint& c, const ProfileRecord& l, const ProfileRecord& r) {
-    if (!resolve_profile_field(l.kind, l.payload, c.field)) return false;
-    if (c.right_field.empty()) return true;
-    return resolve_profile_field(r.kind, r.payload, c.right_field).has_value();
+// The name of a field the constraint needs and the profile does not state, or
+// nullptr. The profile types write a value that was not observed as an empty
+// string, so that is unknown too: two unknown values are not equal values.
+static const std::string* missing_field(const Constraint& c, const ProfileRecord& l, const ProfileRecord& r) {
+    auto stated = [](const ProfileRecord& p, const std::string& field) {
+        const std::optional<Canon> v = resolve_profile_field(p.kind, p.payload, field);
+        return v && !v->is_null() && !(v->kind() == CanonKind::Str && v->as_string().empty());
+    };
+    if (!stated(l, c.field)) return &c.field;
+    if (!c.right_field.empty() && !stated(r, c.right_field)) return &c.right_field;
+    return nullptr;
 }
 
+static RuleEval eval_clauses(const CompatibilityRule& rule, const ProfileRecord& l, const ProfileRecord& r);
+
 static RuleEval eval_rule(const CompatibilityRule& rule, const ProfileRecord& l, const ProfileRecord& r) {
+    RuleEval e = eval_clauses(rule, l, r);
+    // EXACT is proven by identical content alone, never by a rule.
+    if (e.outcome == Outcome::Exact) e.outcome = Outcome::Compatible;
+    // An incompatibility clause that could not be checked may be the one that
+    // applies: nothing positive follows from the rest of the rule.
+    if (e.veto_unknown && is_positive(e.outcome)) { e.outcome = Outcome::InsufficientEvidence; e.adaptations.clear(); }
+    return e;
+}
+
+static RuleEval eval_clauses(const CompatibilityRule& rule, const ProfileRecord& l, const ProfileRecord& r) {
     RuleEval e; e.rule = &rule;
     const ProfileKind lk = l.kind, rk = r.kind;
 
     // Explicit-incompatibility clauses (any match -> INCOMPATIBLE, defensively).
     for (const auto& c : rule.incompatible_with) {
-        if (!constraint_known(c, l, r)) { e.missing = true; e.missing_evidence.push_back(c.field); continue; }
+        if (const std::string* f = missing_field(c, l, r)) { e.missing = e.veto_unknown = true; e.missing_evidence.push_back(*f); continue; }
         std::string ok, notk;
         if (c.evaluate(l.payload, r.payload, lk, rk, ok, notk)) {
             e.definite = true; e.incompat = true; e.outcome = Outcome::Incompatible;
-            e.failed.push_back(ConstraintItem{c.field, ok, notk, false, notk});
+            e.failed.push_back(ConstraintItem{c.field, ok, notk, false, "incompatibility applies: " + ok});
             return e;
         }
-        e.satisfied.push_back(ConstraintItem{c.field, ok, notk, true, ok});
+        e.satisfied.push_back(ConstraintItem{c.field, ok, notk, true, "incompatibility does not apply: " + notk});
     }
 
     // Required conjunction.
     bool all = true;
     for (const auto& c : rule.required) {
-        if (!constraint_known(c, l, r)) {
+        if (const std::string* f = missing_field(c, l, r)) {
             e.missing = true;
-            e.missing_evidence.push_back(c.field);
+            e.missing_evidence.push_back(*f);
             e.failed.push_back(ConstraintItem{c.field, std::string(), std::string(), false, "missing evidence"});
             all = false;
             continue;
@@ -399,14 +489,18 @@ static RuleEval eval_rule(const CompatibilityRule& rule, const ProfileRecord& l,
     // Allowed disjunction (at least one; if provided).
     if (!rule.any_of.empty()) {
         bool any = false, any_missing = false;
+        std::vector<std::string> unknown;
         for (const auto& c : rule.any_of) {
-            if (!constraint_known(c, l, r)) { any_missing = true; continue; }
+            if (const std::string* f = missing_field(c, l, r)) { any_missing = true; unknown.push_back(*f); continue; }
             std::string ok, notk;
             if (c.evaluate(l.payload, r.payload, lk, rk, ok, notk)) { any = true; e.satisfied.push_back(ConstraintItem{c.field, ok, notk, true, ok}); break; }
             e.failed.push_back(ConstraintItem{c.field, ok, notk, false, notk});
         }
         if (!any) {
-            if (any_missing) { e.missing = true; e.definite = true; e.outcome = Outcome::InsufficientEvidence; }
+            if (any_missing) {
+                e.missing = true; e.definite = true; e.outcome = Outcome::InsufficientEvidence;
+                e.missing_evidence.insert(e.missing_evidence.end(), unknown.begin(), unknown.end());
+            }
             else { e.definite = false; e.outcome = Outcome::Unknown; }
             return e;
         }
@@ -415,13 +509,14 @@ static RuleEval eval_rule(const CompatibilityRule& rule, const ProfileRecord& l,
     // Kind-specific result.
     switch (rule.kind) {
         case RuleKind::Conditional: {
-            bool cond = true;
+            bool cond = true, unknown = false;
             for (const auto& c : rule.conditions) {
-                if (!constraint_known(c, l, r)) { e.missing = true; e.missing_evidence.push_back(c.field); cond = false; continue; }
+                if (const std::string* f = missing_field(c, l, r)) { e.missing = unknown = true; e.missing_evidence.push_back(*f); continue; }
                 std::string ok, notk;
                 if (!c.evaluate(l.payload, r.payload, lk, rk, ok, notk)) { cond = false; e.failed.push_back(ConstraintItem{c.field, ok, notk, false, notk}); }
             }
             e.definite = true;
+            if (cond && unknown) { e.outcome = Outcome::InsufficientEvidence; return e; }   // not known to be unmet, not known to hold
             e.outcome = cond ? rule.outcome : Outcome::Conditional;
             e.adaptations = rule.adaptations;
             return e;
@@ -438,14 +533,33 @@ static RuleEval eval_rule(const CompatibilityRule& rule, const ProfileRecord& l,
     }
 }
 
+// Deterministic decision identity from the evaluation inputs.
+static Uuid decision_identity(const Uuid& left, const Uuid& right, std::uint64_t registry_gen, bool requirement, const Uuid& policy) {
+    Canon::Record ir = Canon::rec();
+    Canon::put_uuid(ir, 1, left);
+    Canon::put_uuid(ir, 2, right);
+    Canon::put_uint(ir, 3, registry_gen);
+    Canon::put_str(ir, 4, requirement ? "requirement" : "pair");
+    Canon::put_bool(ir, 5, requirement);
+    Canon::put_uuid(ir, 6, policy);
+    return digest_to_uuid(canonical_fingerprint(Canon::mk_record(std::move(ir))));
+}
+
+static bool identical(const ProfileRecord& a, const ProfileRecord& b) {
+    // Field tags mean something else in every kind, so equal content is an equal identity only within one.
+    return a.kind == b.kind && a.fingerprint == b.fingerprint;
+}
+
 // ---------------------------------------------------------------------------
-// Core deterministic evaluator (caller must NOT hold the lock)
+// Core deterministic evaluator (the caller holds the lock)
 // ---------------------------------------------------------------------------
 CompatibilityDecision CompatibilityRegistry::evaluate_locked(Uuid left, Uuid right, bool requirement) const {
     CompatibilityDecision d;
     d.left = left; d.right = right;
     d.policy_id = policy_id_;
+    d.policy_generation = Generation{policy_gen_};
     d.registry_generation = Generation{registry_gen_};
+    d.decision_id = decision_identity(left, right, registry_gen_, requirement, policy_id_);   // every decision has one, whatever its outcome
     d.counterfactual = false;
     d.provenance.push_back("deterministic rule resolution");
 
@@ -466,11 +580,12 @@ CompatibilityDecision CompatibilityRegistry::evaluate_locked(Uuid left, Uuid rig
     }
 
     d.left = l->id; d.right = r->id;
-    if (l->fingerprint == r->fingerprint) {
+    if (identical(*l, *r)) {
         d.outcome = Outcome::Exact;
         d.provenance.push_back("identical canonical identity (exact)");
         d.satisfied.push_back(ConstraintItem{"canonical_fingerprint", l->fingerprint, r->fingerprint, true, "identical"});
         d.digest = d.compute_digest();
+        d.explanation = explain_text(d);
         return d;
     }
 
@@ -538,15 +653,6 @@ CompatibilityDecision CompatibilityRegistry::evaluate_locked(Uuid left, Uuid rig
         }
     }
 
-    // Deterministic decision identity from the evaluation inputs.
-    Canon::Record ir = Canon::rec();
-    Canon::put_uuid(ir, 1, d.left);
-    Canon::put_uuid(ir, 2, d.right);
-    Canon::put_uint(ir, 3, registry_gen_);
-    Canon::put_str(ir, 4, scope);
-    Canon::put_bool(ir, 5, requirement);
-    Canon::put_uuid(ir, 6, policy_id_);
-    d.decision_id = digest_to_uuid(canonical_fingerprint(Canon::mk_record(std::move(ir))));
     d.digest = d.compute_digest();
     if (!requirement) { /* authoritative only from pair */ }
     d.explanation = explain_text(d);
@@ -556,29 +662,26 @@ CompatibilityDecision CompatibilityRegistry::evaluate_locked(Uuid left, Uuid rig
 CompatibilityDecision CompatibilityRegistry::evaluate_pair(Uuid left, Uuid right) const {
     std::lock_guard<std::mutex> lk(mutex_);
     CompatibilityDecision d = evaluate_locked(left, right, false);
-    auto key = d.digest;
-    decisions_[key] = d;
+    decisions_[d.decision_id] = d;
     return d;
 }
 
 CompatibilityDecision CompatibilityRegistry::evaluate_requirement(Uuid candidate, Uuid requirement) const {
     std::lock_guard<std::mutex> lk(mutex_);
     CompatibilityDecision d = evaluate_locked(candidate, requirement, true);
-    decisions_[d.digest] = d;
+    decisions_[d.decision_id] = d;
     return d;
 }
 
 std::optional<CompatibilityDecision> CompatibilityRegistry::find_decision(CompatibilityDecisionId id) const {
     std::lock_guard<std::mutex> lk(mutex_);
-    // decisions_ keyed by digest; also keep a small index by id.
-    for (const auto& [dig, dec] : decisions_) { if (dec.decision_id == id.value) return dec; }
-    return std::nullopt;
+    auto it = decisions_.find(id.value);
+    if (it == decisions_.end()) return std::nullopt;
+    return it->second;
 }
 
 std::optional<CompatibilityDecision> CompatibilityRegistry::replay_decision(CompatibilityDecisionId id) const {
-    std::lock_guard<std::mutex> lk(mutex_);
-    for (const auto& [dig, dec] : decisions_) { if (dec.decision_id == id.value) return dec; }
-    return std::nullopt;
+    return find_decision(id);
 }
 
 // ---------------------------------------------------------------------------
@@ -604,11 +707,14 @@ std::vector<Uuid> CompatibilityRegistry::dependents_of(Uuid id) const {
 void CompatibilityRegistry::propagate_invalidation(Uuid id) {
     std::lock_guard<std::mutex> lk(mutex_);
     std::vector<Uuid> stack{id};
-    std::vector<Uuid> seen;
+    std::unordered_set<Uuid, UuidHash> seen{id};
+    bool changed = false;
     while (!stack.empty()) {
         Uuid cur = stack.back(); stack.pop_back();
         auto it = profiles_.find(cur);
-        if (it != profiles_.end()) {
+        // A profile that is already invalid keeps the reason it was invalidated for.
+        if (it != profiles_.end() && std::any_of(it->second.begin(), it->second.end(), [](const ProfileRecord& p) { return p.active; })) {
+            changed = true;
             for (auto& p : it->second) { p.active = false; p.superseded = true; }
             Invalidation inv; inv.target = cur;
             inv.generation = Generation{it->second.empty() ? 0u : it->second.back().generation.value};
@@ -619,11 +725,11 @@ void CompatibilityRegistry::propagate_invalidation(Uuid id) {
         auto dit = reverse_.find(cur);
         if (dit != reverse_.end()) {
             for (const auto& n : dit->second) {
-                if (std::find(seen.begin(), seen.end(), n) == seen.end()) { seen.push_back(n); stack.push_back(n); }
+                if (seen.insert(n).second) stack.push_back(n);
             }
         }
     }
-    registry_gen_++;
+    if (changed) registry_gen_++;
 }
 
 // ---------------------------------------------------------------------------
@@ -642,23 +748,42 @@ CompatibilityDecision CompatibilityRegistry::counterfactual_pair(Uuid left, Uuid
     CompatibilityDecision d;
     d.left = left; d.right = right; d.registry_generation = Generation{registry_gen_};
     d.policy_id = policy_id_;
+    d.policy_generation = Generation{policy_gen_};
 
     if (!l || !r) { d.outcome = Outcome::Unknown; d.counterfactual = true; d.provenance.push_back("counterfactual: profile absent"); d.digest = d.compute_digest(); return d; }
 
     ProfileRecord l2 = *l, r2 = *r;
     for (const auto& ed : edits) {
-        // Split edit: apply to the side that owns the field, else left.
-        ProfileRecord* target = &l2;
-        if (resolve_profile_field(r->kind, r->payload, ed.field)) target = &r2;
-        if (resolve_profile_field(target->kind, target->payload, ed.field)) {
-            target->payload = apply_profile_field_edit(target->kind, target->payload, ed.field, ed.value);
-            target->fingerprint = canonical_fingerprint_hex(target->payload);
+        // The side that states the field, right before left; a field neither
+        // side states yet is added to the first side whose kind has it.
+        const bool on_right = resolve_profile_field(r2.kind, r2.payload, ed.field).has_value();
+        const bool on_left = resolve_profile_field(l2.kind, l2.payload, ed.field).has_value();
+        bool applied = false;
+        for (ProfileRecord* target : {on_right ? &r2 : &l2, on_right || on_left ? nullptr : &r2}) {
+            if (!target || applied) continue;
+            try {
+                target->payload = apply_profile_field_edit(target->kind, target->payload, ed.field, ed.value);
+                target->fingerprint = canonical_fingerprint_hex(target->payload);
+                applied = true;
+            } catch (const std::runtime_error&) {
+                // this kind has no such field
+            }
         }
+        if (!applied) d.missing_evidence.push_back(ed.field);
+    }
+    if (!d.missing_evidence.empty() || identical(l2, r2)) {
+        // An edit that applies to neither side leaves the question unanswered.
+        d.counterfactual = true;
+        d.outcome = d.missing_evidence.empty() ? Outcome::Exact : Outcome::Unknown;
+        d.provenance.push_back(d.missing_evidence.empty() ? "identical canonical identity (exact)" : "counterfactual: neither profile has the edited field");
+        d.provenance.push_back("counterfactual (derived) -- never authoritative");
+        d.digest = d.compute_digest();
+        d.explanation = explain_text(d);
+        return d;
     }
 
     d.counterfactual = true;
     d.outcome = Outcome::Unknown;
-    const std::string scope = "counterfactual";
     std::vector<CompatibilityRule> cand;
     for (const auto& [id, rr] : rules_) {
         if (!rr.active) continue;
@@ -876,6 +1001,7 @@ static Canon enc_decision(const CompatibilityDecision& d) {
     Canon::put_uint(r, 14, d.registry_generation.value);
     Canon::put_bool(r, 15, d.counterfactual);
     Canon::put_bytes(r, 16, std::string(reinterpret_cast<const char*>(d.digest.data()), d.digest.size()));
+    Canon::put_str(r, 17, d.explanation);
     return Canon::mk_record(std::move(r));
 }
 
@@ -884,11 +1010,22 @@ std::vector<std::uint8_t> CompatibilityRegistry::snapshot() const {
     Canon::Record root = Canon::rec();
     Canon::put_uint(root, 1, registry_gen_);
     Canon::put_uuid(root, 2, policy_id_);
-    { Canon::Seq s; for (const auto& [id, hist] : profiles_) { (void)id; for (const auto& p : hist) s.push_back(enc_profile(p)); } Canon::put_seq(root, 3, std::move(s)); }
-    { Canon::Seq s; for (const auto& [id, rr] : rules_) { (void)id; s.push_back(enc_rule(rr.rule, rr.active)); } Canon::put_seq(root, 4, std::move(s)); }
-    { Canon::Seq s; for (const auto& [id, ev] : evidence_) { (void)id; s.push_back(enc_evidence(ev)); } Canon::put_seq(root, 5, std::move(s)); }
+    // Sorted by identity: equal state gives equal bytes, whatever order it was built in.
+    auto sorted = [](const auto& map) {
+        std::vector<Uuid> ids;
+        for (const auto& kv : map) ids.push_back(kv.first);
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+    { Canon::Seq s; for (const auto& id : sorted(profiles_)) for (const auto& p : profiles_.at(id)) s.push_back(enc_profile(p)); Canon::put_seq(root, 3, std::move(s)); }
+    { Canon::Seq s; for (const auto& id : sorted(rules_)) { const RuleRecord& rr = rules_.at(id); s.push_back(enc_rule(rr.rule, rr.active)); } Canon::put_seq(root, 4, std::move(s)); }
+    { Canon::Seq s; for (const auto& id : sorted(evidence_)) s.push_back(enc_evidence(evidence_.at(id))); Canon::put_seq(root, 5, std::move(s)); }
     { Canon::Seq s; for (const auto& iv : invalidations_) s.push_back(enc_invalidation(iv)); Canon::put_seq(root, 6, std::move(s)); }
-    { Canon::Seq s; for (const auto& [dig, dec] : decisions_) { (void)dig; s.push_back(enc_decision(dec)); } Canon::put_seq(root, 7, std::move(s)); }
+    { Canon::Seq s; for (const auto& id : sorted(decisions_)) s.push_back(enc_decision(decisions_.at(id))); Canon::put_seq(root, 7, std::move(s)); }
+    // Fields 8 to 10 are absent from snapshots of earlier versions.
+    Canon::put_uint(root, 8, rule_gen_);
+    Canon::put_uint(root, 9, policy_gen_);
+    { Canon::Seq s; for (const auto& rr : rule_history_) s.push_back(enc_rule(rr.rule, false)); Canon::put_seq(root, 10, std::move(s)); }
 
     std::vector<std::uint8_t> payload = canonical_encode(Canon::mk_record(std::move(root)));
     Sha256::Digest chk = Sha256::compute(payload.data(), payload.size());
@@ -916,105 +1053,135 @@ static E checked_enum(const Canon* v, E last, const char* what) {
     return static_cast<E>(raw);
 }
 
+// snapshot() writes every field below, so one that is absent or of another kind
+// is damage, not a default.
+static const Canon& need(const Canon& c, std::uint32_t tag, CanonKind kind) {
+    const Canon* v = c.field(tag);
+    if (!v || v->kind() != kind) throw std::runtime_error("recover: missing or malformed field " + std::to_string(tag));
+    return *v;
+}
+static const Canon& need_any(const Canon& c, std::uint32_t tag) {
+    const Canon* v = c.field(tag);
+    if (!v) throw std::runtime_error("recover: missing field " + std::to_string(tag));
+    return *v;
+}
+static Uuid need_uuid(const Canon& c, std::uint32_t tag) { return need(c, tag, CanonKind::Uuid).as_uuid(); }
+static std::uint64_t need_uint(const Canon& c, std::uint32_t tag) { return need(c, tag, CanonKind::Uint).as_uint(); }
+static bool need_bool(const Canon& c, std::uint32_t tag) { return need(c, tag, CanonKind::Bool).as_bool(); }
+static const std::string& need_str(const Canon& c, std::uint32_t tag) { return need(c, tag, CanonKind::Str).as_string(); }
+static const Canon::Seq& need_seq(const Canon& c, std::uint32_t tag) { return need(c, tag, CanonKind::Sequence).as_seq(); }
+static std::vector<std::string> need_strings(const Canon& c, std::uint32_t tag) {
+    std::vector<std::string> out;
+    for (const auto& e : need_seq(c, tag)) {
+        if (e.kind() != CanonKind::Str) throw std::runtime_error("recover: malformed list in field " + std::to_string(tag));
+        out.push_back(e.as_string());
+    }
+    return out;
+}
+
 static Constraint dec_constraint(const Canon& c) {
     Constraint x;
-    auto v = c.field(1); if (v && v->kind()==CanonKind::Uint) x.op = checked_enum(v, PredOp::Truthy, "predicate");
-    v = c.field(2); if (v && v->kind()==CanonKind::Str) x.field = v->as_string();
-    v = c.field(3); if (v && v->kind()==CanonKind::Str) x.right_field = v->as_string();
-    v = c.field(4); if (v) x.expected = *v;
-    v = c.field(5); if (v) x.expected2 = *v;
-    v = c.field(6); if (v && v->kind()==CanonKind::Sequence) { for (auto& e : v->as_seq()) x.set.push_back(e); }
-    v = c.field(7); if (v && v->kind()==CanonKind::Str) x.note = v->as_string();
+    x.op = checked_enum(&need(c, 1, CanonKind::Uint), PredOp::Truthy, "predicate");
+    x.field = need_str(c, 2);
+    x.right_field = need_str(c, 3);
+    x.expected = need_any(c, 4);
+    x.expected2 = need_any(c, 5);
+    x.set = need_seq(c, 6);
+    x.note = need_str(c, 7);
     return x;
 }
 
 static ConstraintItem dec_constraint_item(const Canon& c) {
-    ConstraintItem x;
-    auto v = c.field(1); if (v && v->kind()==CanonKind::Str) x.dimension = v->as_string();
-    v = c.field(2); if (v && v->kind()==CanonKind::Str) x.left = v->as_string();
-    v = c.field(3); if (v && v->kind()==CanonKind::Str) x.right = v->as_string();
-    v = c.field(4); if (v && v->kind()==CanonKind::Bool) x.satisfied = v->as_bool();
-    v = c.field(5); if (v && v->kind()==CanonKind::Str) x.note = v->as_string();
-    return x;
+    return ConstraintItem{need_str(c, 1), need_str(c, 2), need_str(c, 3), need_bool(c, 4), need_str(c, 5)};
 }
 
 static ProfileRecord dec_profile(const Canon& c) {
     ProfileRecord p;
-    auto v = c.field(1); if (v && v->kind()==CanonKind::Uuid) p.id = v->as_uuid();
-    v = c.field(2); if (v && v->kind()==CanonKind::Uint) p.kind = checked_enum(v, ProfileKind::CapabilitySet, "profile kind");
-    v = c.field(3); if (v && v->kind()==CanonKind::Uint) p.generation.value = v->as_uint();
-    v = c.field(4); if (v && v->kind()==CanonKind::Record) p.payload = Canon::mk_record(v->as_record());
-    v = c.field(5); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) if (e.kind()==CanonKind::Uuid) p.deps.push_back(e.as_uuid());
-    v = c.field(6); if (v && v->kind()==CanonKind::Bool) p.active = v->as_bool();
-    v = c.field(7); if (v && v->kind()==CanonKind::Bool) p.superseded = v->as_bool();
-    v = c.field(8); if (v && v->kind()==CanonKind::Str) p.provenance = v->as_string();
-    v = c.field(9); if (v && v->kind()==CanonKind::Str) p.fingerprint = v->as_string();
+    p.id = need_uuid(c, 1);
+    p.kind = checked_enum(&need(c, 2, CanonKind::Uint), ProfileKind::CapabilitySet, "profile kind");
+    p.generation.value = need_uint(c, 3);
+    p.payload = need(c, 4, CanonKind::Record);
+    for (const auto& e : need_seq(c, 5)) {
+        if (e.kind() != CanonKind::Uuid) throw std::runtime_error("recover: malformed dependency");
+        p.deps.push_back(e.as_uuid());
+    }
+    p.active = need_bool(c, 6);
+    p.superseded = need_bool(c, 7);
+    p.provenance = need_str(c, 8);
+    p.fingerprint = need_str(c, 9);
     return p;
 }
 
-static void dec_rule(const Canon& c, RuleRecord& rr) {
-    auto v = c.field(1); if (v && v->kind()==CanonKind::Uuid) rr.rule.rule_id = CompatibilityRuleId(v->as_uuid());
-    v = c.field(2); if (v && v->kind()==CanonKind::Uint) rr.rule.generation.value = v->as_uint();
-    v = c.field(3); if (v && v->kind()==CanonKind::Str) rr.rule.domain = v->as_string();
-    v = c.field(4); if (v && v->kind()==CanonKind::Str) rr.rule.scope = v->as_string();
-    v = c.field(5); if (v && v->kind()==CanonKind::Int) rr.rule.priority = static_cast<int>(v->as_int());
-    v = c.field(6); if (v && v->kind()==CanonKind::Bool) rr.active = v->as_bool();
-    v = c.field(7); if (v && v->kind()==CanonKind::Uint) rr.rule.left_kind = checked_enum(v, ProfileKind::CapabilitySet, "profile kind");
-    v = c.field(8); if (v && v->kind()==CanonKind::Uint) rr.rule.right_kind = checked_enum(v, ProfileKind::CapabilitySet, "profile kind");
-    v = c.field(9); if (v && v->kind()==CanonKind::Uint) rr.rule.kind = checked_enum(v, RuleKind::PolicyOverride, "rule kind");
-    v = c.field(10); if (v && v->kind()==CanonKind::Uint) rr.rule.outcome = checked_enum(v, Outcome::InsufficientEvidence, "outcome");
-    v = c.field(11); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) rr.rule.required.push_back(dec_constraint(e));
-    v = c.field(12); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) rr.rule.any_of.push_back(dec_constraint(e));
-    v = c.field(13); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) rr.rule.incompatible_with.push_back(dec_constraint(e));
-    v = c.field(14); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) rr.rule.conditions.push_back(dec_constraint(e));
-    v = c.field(15); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) if (e.kind()==CanonKind::Str) rr.rule.adaptations.push_back(e.as_string());
-    v = c.field(16); if (v && v->kind()==CanonKind::Str) rr.rule.provenance = v->as_string();
+static RuleRecord dec_rule(const Canon& c) {
+    RuleRecord rr;
+    CompatibilityRule& rule = rr.rule;
+    rule.rule_id = CompatibilityRuleId(need_uuid(c, 1));
+    rule.generation.value = need_uint(c, 2);
+    if (rule.generation.value == 0) throw std::runtime_error("recover: impossible rule generation");
+    rule.domain = need_str(c, 3);
+    rule.scope = need_str(c, 4);
+    const std::int64_t priority = need(c, 5, CanonKind::Int).as_int();
+    if (priority < std::numeric_limits<int>::min() || priority > std::numeric_limits<int>::max()) throw std::runtime_error("recover: rule priority out of range");
+    rule.priority = static_cast<int>(priority);
+    rr.active = rule.active = need_bool(c, 6);
+    rr.superseded = !rr.active;
+    // The two kinds are written only when the rule is limited to them.
+    if (c.field(7)) rule.left_kind = checked_enum(&need(c, 7, CanonKind::Uint), ProfileKind::CapabilitySet, "profile kind");
+    if (c.field(8)) rule.right_kind = checked_enum(&need(c, 8, CanonKind::Uint), ProfileKind::CapabilitySet, "profile kind");
+    rule.kind = checked_enum(&need(c, 9, CanonKind::Uint), RuleKind::PolicyOverride, "rule kind");
+    rule.outcome = checked_enum(&need(c, 10, CanonKind::Uint), Outcome::InsufficientEvidence, "outcome");
+    for (const auto& e : need_seq(c, 11)) rule.required.push_back(dec_constraint(e));
+    for (const auto& e : need_seq(c, 12)) rule.any_of.push_back(dec_constraint(e));
+    for (const auto& e : need_seq(c, 13)) rule.incompatible_with.push_back(dec_constraint(e));
+    for (const auto& e : need_seq(c, 14)) rule.conditions.push_back(dec_constraint(e));
+    rule.adaptations = need_strings(c, 15);
+    rule.provenance = need_str(c, 16);
+    return rr;
 }
 
 static EvidenceRecord dec_evidence(const Canon& c) {
     EvidenceRecord e;
-    auto v = c.field(1); if (v && v->kind()==CanonKind::Uuid) e.id = EvidenceId(v->as_uuid());
-    v = c.field(2); if (v && v->kind()==CanonKind::Uuid) e.subject = v->as_uuid();
-    v = c.field(3); if (v && v->kind()==CanonKind::Str) e.field = v->as_string();
-    v = c.field(4); if (v) e.value = *v;
-    v = c.field(5); if (v && v->kind()==CanonKind::Str) e.provenance = v->as_string();
-    v = c.field(6); if (v && v->kind()==CanonKind::Str) e.source = v->as_string();
-    v = c.field(7); if (v && v->kind()==CanonKind::Uint) e.source_generation.value = v->as_uint();
-    v = c.field(8); if (v && v->kind()==CanonKind::Str) e.observed_timestamp = v->as_string();
-    v = c.field(9); if (v && v->kind()==CanonKind::Uint) e.kind = checked_enum(v, EvidenceKind::Unavailable, "evidence kind");
-    v = c.field(10); if (v && v->kind()==CanonKind::Bool) e.validated = v->as_bool();
-    v = c.field(11); if (v && v->kind()==CanonKind::Str) e.digest_hex = v->as_string();
+    e.id = EvidenceId(need_uuid(c, 1));
+    e.subject = need_uuid(c, 2);
+    e.field = need_str(c, 3);
+    e.value = need_any(c, 4);
+    e.provenance = need_str(c, 5);
+    e.source = need_str(c, 6);
+    e.source_generation.value = need_uint(c, 7);
+    e.observed_timestamp = need_str(c, 8);
+    e.kind = checked_enum(&need(c, 9, CanonKind::Uint), EvidenceKind::Unavailable, "evidence kind");
+    e.validated = need_bool(c, 10);
+    e.digest_hex = need_str(c, 11);
     return e;
 }
 
 static Invalidation dec_invalidation(const Canon& c) {
-    Invalidation iv;
-    auto v = c.field(1); if (v && v->kind()==CanonKind::Uuid) iv.target = v->as_uuid();
-    v = c.field(2); if (v && v->kind()==CanonKind::Uint) iv.generation.value = v->as_uint();
-    v = c.field(3); if (v && v->kind()==CanonKind::Str) iv.reason = v->as_string();
-    v = c.field(4); if (v && v->kind()==CanonKind::Str) iv.fingerprint_before = v->as_string();
-    return iv;
+    return Invalidation{need_uuid(c, 1), Generation{need_uint(c, 2)}, need_str(c, 3), need_str(c, 4)};
 }
 
 static CompatibilityDecision dec_decision(const Canon& c) {
     CompatibilityDecision d;
-    auto v = c.field(1); if (v && v->kind()==CanonKind::Uuid) d.decision_id = v->as_uuid();
-    v = c.field(2); if (v && v->kind()==CanonKind::Uuid) d.left = v->as_uuid();
-    v = c.field(3); if (v && v->kind()==CanonKind::Uuid) d.right = v->as_uuid();
-    v = c.field(4); if (v && v->kind()==CanonKind::Uint) d.outcome = checked_enum(v, Outcome::InsufficientEvidence, "outcome");
-    v = c.field(5); if (v && v->kind()==CanonKind::Uuid) d.rule_id = v->as_uuid();
-    v = c.field(6); if (v && v->kind()==CanonKind::Uint) d.rule_generation.value = v->as_uint();
-    v = c.field(7); if (v && v->kind()==CanonKind::Uuid) d.policy_id = v->as_uuid();
-    v = c.field(8); if (v && v->kind()==CanonKind::Uint) d.policy_generation.value = v->as_uint();
-    v = c.field(9); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) d.satisfied.push_back(dec_constraint_item(e));
-    v = c.field(10); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) d.failed.push_back(dec_constraint_item(e));
-    v = c.field(11); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) if (e.kind()==CanonKind::Str) d.adaptations.push_back(e.as_string());
-    v = c.field(12); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) if (e.kind()==CanonKind::Str) d.missing_evidence.push_back(e.as_string());
-    v = c.field(13); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) if (e.kind()==CanonKind::Str) d.provenance.push_back(e.as_string());
-    v = c.field(14); if (v && v->kind()==CanonKind::Uint) d.registry_generation.value = v->as_uint();
-    v = c.field(15); if (v && v->kind()==CanonKind::Bool) d.counterfactual = v->as_bool();
-    v = c.field(16); if (v && v->kind()==CanonKind::Bytes) { const std::string& s = v->as_string(); std::copy_n(s.data(), std::min<std::size_t>(s.size(), 32), d.digest.begin()); }
-    (void)c;
+    d.decision_id = need_uuid(c, 1);
+    d.left = need_uuid(c, 2);
+    d.right = need_uuid(c, 3);
+    d.outcome = checked_enum(&need(c, 4, CanonKind::Uint), Outcome::InsufficientEvidence, "outcome");
+    d.rule_id = need_uuid(c, 5);
+    d.rule_generation.value = need_uint(c, 6);
+    d.policy_id = need_uuid(c, 7);
+    d.policy_generation.value = need_uint(c, 8);
+    for (const auto& e : need_seq(c, 9)) d.satisfied.push_back(dec_constraint_item(e));
+    for (const auto& e : need_seq(c, 10)) d.failed.push_back(dec_constraint_item(e));
+    d.adaptations = need_strings(c, 11);
+    d.missing_evidence = need_strings(c, 12);
+    d.provenance = need_strings(c, 13);
+    d.registry_generation.value = need_uint(c, 14);
+    d.counterfactual = need_bool(c, 15);
+    const std::string& digest = need(c, 16, CanonKind::Bytes).as_string();
+    d.digest = d.compute_digest();
+    if (digest.size() != d.digest.size() || std::memcmp(digest.data(), d.digest.data(), digest.size()) != 0) throw std::runtime_error("recover: decision digest mismatch (corruption)");
+    // Earlier versions gave EXACT decisions and those about an absent profile no identity.
+    if (d.decision_id.is_zero()) d.decision_id = decision_identity(d.left, d.right, d.registry_generation.value, false, d.policy_id);
+    if (c.field(17)) d.explanation = need_str(c, 17);
     return d;
 }
 
@@ -1032,58 +1199,99 @@ std::unique_ptr<CompatibilityRegistry> CompatibilityRegistry::recover(std::span<
     Canon doc = canonical_decode(payload);
     if (doc.kind() != CanonKind::Record) throw std::runtime_error("recover: payload not a record");
     auto reg = std::make_unique<CompatibilityRegistry>();
-    auto v = doc.field(1); if (v && v->kind()==CanonKind::Uint) reg->registry_gen_ = v->as_uint();
-    v = doc.field(2); if (v && v->kind()==CanonKind::Uuid) reg->policy_id_ = v->as_uuid();
-    v = doc.field(3); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) {
+    reg->registry_gen_ = need_uint(doc, 1);
+    reg->policy_id_ = need_uuid(doc, 2);
+    for (const auto& e : need_seq(doc, 3)) {
         ProfileRecord p = dec_profile(e);
         // verify fingerprint integrity
-        if (!p.fingerprint.empty() && canonical_fingerprint_hex(p.payload) != p.fingerprint) throw std::runtime_error("recover: profile fingerprint mismatch (corruption)");
+        if (canonical_fingerprint_hex(p.payload) != p.fingerprint) throw std::runtime_error("recover: profile fingerprint mismatch (corruption)");
         reg->profiles_[p.id].push_back(std::move(p));
     }
-    // Each profile's history must carry strictly increasing generations from 1.
+    // Each profile's history must carry strictly increasing generations from 1,
+    // and only the newest of them can be active.
     for (const auto& [id, hist] : reg->profiles_) {
         std::uint64_t prev = 0;
         for (const auto& p : hist) {
             if (p.generation.value <= prev) throw std::runtime_error("recover: impossible profile generation for " + id.to_string());
+            if (p.active && &p != &hist.back()) throw std::runtime_error("recover: superseded profile generation is active for " + id.to_string());
             prev = p.generation.value;
         }
     }
+    // Every mutation advances the registry, so it is never behind what it holds.
+    if (reg->registry_gen_ < need_seq(doc, 3).size() || reg->registry_gen_ < need_seq(doc, 4).size()) throw std::runtime_error("recover: impossible registry generation");
     // rebuild dependency edges
     for (auto& [id, hist] : reg->profiles_) { for (auto& p : hist) reg->add_dependency(id, p.deps); }
-    v = doc.field(4); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) {
-        RuleRecord rr; dec_rule(e, rr);
-        if (rr.rule.generation.value == 0) throw std::runtime_error("recover: impossible rule generation");
-        reg->rules_[rr.rule.rule_id] = std::move(rr);
+    for (const auto& e : need_seq(doc, 4)) {
+        RuleRecord rr = dec_rule(e);
+        reg->rule_gen_ = std::max(reg->rule_gen_, rr.rule.generation.value);
+        const Uuid id = rr.rule.rule_id;
+        if (!reg->rules_.emplace(id, std::move(rr)).second) throw std::runtime_error("recover: duplicate rule " + id.to_string());
     }
-    v = doc.field(5); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) {
+    for (const auto& e : need_seq(doc, 5)) {
         EvidenceRecord ev = dec_evidence(e);
         if (!ev.source.empty()) {
             std::uint64_t& newest = reg->source_generation_[ev.source];
             newest = std::max(newest, ev.source_generation.value);
         }
-        reg->evidence_[ev.id] = std::move(ev);
+        const Uuid id = ev.id;
+        if (!reg->evidence_.emplace(id, std::move(ev)).second) throw std::runtime_error("recover: duplicate evidence " + id.to_string());
     }
-    v = doc.field(6); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) reg->invalidations_.push_back(dec_invalidation(e));
-    v = doc.field(7); if (v && v->kind()==CanonKind::Sequence) for (auto& e : v->as_seq()) {
-        CompatibilityDecision d = dec_decision(e); reg->decisions_[d.digest] = std::move(d);
+    for (const auto& e : need_seq(doc, 6)) reg->invalidations_.push_back(dec_invalidation(e));
+    for (const auto& e : need_seq(doc, 7)) {
+        CompatibilityDecision d = dec_decision(e);
+        if (d.registry_generation.value > reg->registry_gen_) throw std::runtime_error("recover: decision is ahead of the registry generation");
+        if (!doc.field(8) && d.explanation.empty()) d.explanation = reg->explain_text(d);
+        const Uuid id = d.decision_id;
+        if (!reg->decisions_.emplace(id, std::move(d)).second) throw std::runtime_error("recover: duplicate decision " + id.to_string());
+    }
+    if (doc.field(8)) {
+        reg->rule_gen_ = need_uint(doc, 8);
+        reg->policy_gen_ = need_uint(doc, 9);
+        for (const auto& e : need_seq(doc, 10)) reg->rule_history_.push_back(dec_rule(e));
     }
     if (reg->has_cycle()) throw std::runtime_error("recover: dependency cycle in snapshot");
-    if (reg->profiles_.empty()) { /* allowed but sanity: empty registry */ }
     return reg;
 }
 
+// Writes and flushes a file next to the target and renames it over the target:
+// a save that fails or is interrupted leaves the previous snapshot intact.
 bool CompatibilityRegistry::save(const std::string& path) const {
-    std::vector<std::uint8_t> bytes = snapshot();
-    std::ofstream f(path, std::ios::binary);
+    const std::vector<std::uint8_t> bytes = snapshot();
+    static std::atomic<unsigned> counter{0};
+#ifdef _WIN32
+    const unsigned long pid = ::GetCurrentProcessId();
+#else
+    const unsigned long pid = 0;
+#endif
+    const std::string tmp = path + "." + std::to_string(pid) + "-" + std::to_string(++counter) + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return false;
-    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    return static_cast<bool>(f);
+    bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size() && std::fflush(f) == 0;
+#ifdef _WIN32
+    ok = ok && ::_commit(::_fileno(f)) == 0;
+#endif
+    ok = std::fclose(f) == 0 && ok;
+#ifdef _WIN32
+    bool replaced = false;
+    for (int i = 0; ok && !replaced && i < 200; ++i) {
+        replaced = ::MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+        const unsigned long e = replaced ? 0 : ::GetLastError();
+        if (!replaced && e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION) break;
+        if (!replaced) ::Sleep(10);   // a reader has the previous snapshot open
+    }
+    ok = replaced;
+#else
+    ok = ok && std::rename(tmp.c_str(), path.c_str()) == 0;
+#endif
+    if (!ok) std::remove(tmp.c_str());
+    return ok;
 }
 
 std::unique_ptr<CompatibilityRegistry> CompatibilityRegistry::load(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("load: cannot open " + path);
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (f.bad()) throw std::runtime_error("load: cannot read " + path);
     return recover(bytes);
 }
 

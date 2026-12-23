@@ -72,7 +72,17 @@ static void w_u64be(std::vector<std::uint8_t>& out, std::uint64_t v) {
     for (int i = 7; i >= 0; --i) out.push_back(static_cast<std::uint8_t>((v >> (i * 8)) & 0xFFu));
 }
 
-static void append_element(const Canon& c, std::vector<std::uint8_t>& out) {
+// Bounds the recursion of encoder and decoder alike: untrusted input must not
+// exhaust the stack, and whatever is encoded has to be decodable again.
+static constexpr std::size_t kMaxDepth = 128;
+
+static void w_len(std::vector<std::uint8_t>& out, std::size_t n) {
+    if (n > 0xFFFFFFFFu) throw CanonError("canonical_encode: element exceeds the 32-bit length field");
+    w_u32be(out, static_cast<std::uint32_t>(n));
+}
+
+static void append_element(const Canon& c, std::vector<std::uint8_t>& out, std::size_t depth) {
+    if (depth > kMaxDepth) throw CanonError("canonical_encode: nesting too deep");
     switch (c.kind()) {
         case CanonKind::Null: w_u8(out, 0x00u); w_u32be(out, 0u); return;
         case CanonKind::Uint: {
@@ -88,7 +98,7 @@ static void append_element(const Canon& c, std::vector<std::uint8_t>& out) {
         case CanonKind::Bytes: {
             const std::string& s = c.as_string();
             w_u8(out, c.kind() == CanonKind::Str ? 0x04u : 0x05u);
-            w_u32be(out, static_cast<std::uint32_t>(s.size()));
+            w_len(out, s.size());
             out.insert(out.end(), s.begin(), s.end());
             return;
         }
@@ -112,18 +122,18 @@ static void append_element(const Canon& c, std::vector<std::uint8_t>& out) {
             std::vector<std::uint8_t> body;
             for (const auto& ent : r) {
                 w_u32be(body, ent.first);
-                append_element(ent.second, body);
+                append_element(ent.second, body, depth + 1);
             }
             w_u8(out, static_cast<std::uint8_t>(CanonKind::Record));
-            w_u32be(out, static_cast<std::uint32_t>(body.size()));
+            w_len(out, body.size());
             out.insert(out.end(), body.begin(), body.end());
             return;
         }
         case CanonKind::Sequence: {
             std::vector<std::uint8_t> body;
-            for (const Canon& e : c.as_seq()) append_element(e, body);
+            for (const Canon& e : c.as_seq()) append_element(e, body, depth + 1);
             w_u8(out, static_cast<std::uint8_t>(CanonKind::Sequence));
-            w_u32be(out, static_cast<std::uint32_t>(body.size()));
+            w_len(out, body.size());
             out.insert(out.end(), body.begin(), body.end());
             return;
         }
@@ -136,7 +146,7 @@ std::vector<std::uint8_t> canonical_encode(const Canon& c) {
     out.reserve(64);
     out.insert(out.end(), kMagic, kMagic + 4);
     out.push_back(kVersion);
-    append_element(c, out);
+    append_element(c, out, 0);
     return out;
 }
 
@@ -173,15 +183,12 @@ struct Reader {
     }
 };
 
-// Bounds the decoder's recursion: untrusted input (network frames, snapshot
-// files) must not be able to exhaust the stack with nested containers.
-static constexpr std::size_t kMaxDepth = 128;
-
 static Canon parse_element(Reader& rd, std::size_t end, std::size_t depth) {
     if (depth > kMaxDepth) throw CanonError("decode: nesting too deep");
     std::uint8_t kk = rd.u8();
     std::uint32_t len = rd.u32be();
-    if (end - rd.pos < len) throw CanonError("decode: child element length exceeds segment");
+    // The header itself may already have run past the enclosing segment.
+    if (rd.pos > end || end - rd.pos < len) throw CanonError("decode: child element length exceeds segment");
     std::size_t payloadEnd = rd.pos + len;
     switch (static_cast<CanonKind>(kk)) {
         case CanonKind::Null: { if (len != 0) throw CanonError("decode: Null length != 0"); rd.pos = payloadEnd; return Canon::mk_null(); }
